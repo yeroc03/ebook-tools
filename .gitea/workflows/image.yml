@@ -1,0 +1,106 @@
+# Builds the image, runs the repository's tests inside it, and pushes it to
+# your Gitea's container registry as <registry>/<owner>/ebook-tools.
+#
+# Only Gitea reads .gitea/workflows. Once this folder exists, Gitea ignores
+# .github/workflows, which keeps publishing to ghcr.io from GitHub.
+#
+# Where it runs: act_runner starts a job container with the Docker VM's socket,
+# so every docker command here runs on the VM's Docker. A `-v $PWD/...` would
+# name a folder on the VM, not in the job container (it doesn't exist there,
+# and Docker makes an empty one). So the tests go into the container with
+# `docker cp`, which copies from the job container itself.
+#
+# What it pushes:
+#   every run         :sha-1a2b3c4   (the commit it was built from)
+#   on master         :latest
+#   on a tag v1.2     :v1.2
+#
+# Setup in Gitea, once, under Settings → Actions of the repository or of its
+# owner. A repository in an organization sees only the organization's secrets
+# and variables, not your user's or another organization's:
+#   secret   REGISTRY_TOKEN  an access token with write:package
+#                            (your user → Settings → Applications)
+#   variable REGISTRY_USER   who the token belongs to: your username. Needed when
+#                            the repository is in an organization (unset: the
+#                            repository's owner, right only for your own repos)
+#   variable REGISTRY        the registry's host[:port] (unset: Gitea's own host,
+#                            from its ROOT_URL)
+
+name: image
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:        # a "Run workflow" button on the Actions page
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Names
+        # Works out the image's name and tags, and keeps them for later steps
+        # (each line written to $GITHUB_ENV becomes a variable in the next steps).
+        env:
+          REGISTRY: ${{ vars.REGISTRY }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          if [ -z "$REGISTRY" ]; then
+              REGISTRY=${GITHUB_SERVER_URL#*://}      # http://gitea.home.lan/ -> gitea.home.lan/
+              REGISTRY=${REGISTRY%%/*}                #                        -> gitea.home.lan
+          fi
+          image=$REGISTRY/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/ebook-tools
+          tags="$image:sha-${GITHUB_SHA::7}"
+          case $GITHUB_REF in
+              refs/tags/*)       tags="$tags $image:${GITHUB_REF#refs/tags/}" ;;
+              refs/heads/master) tags="$tags $image:latest" ;;
+          esac
+          echo "REGISTRY=$REGISTRY" >> "$GITHUB_ENV"
+          echo "TAGS=$tags" >> "$GITHUB_ENV"
+          echo "will push: $tags"
+
+      - name: Build
+        run: docker build --pull -t ebook-tools:test .
+
+      - name: Test
+        # create, then copy the tests in, then start: the container waits
+        # between create and start, and --rm removes it once it has exited.
+        # docker start -a waits for it and exits with its exit status.
+        run: |
+          id=$(docker create --rm --user 1000:1000 ebook-tools:test /ebook-tools/tests/run.sh)
+          docker cp tests "$id:/ebook-tools/tests"
+          docker start -a "$id"
+          docker run --rm --user 1000:1000 ebook-tools:test calibredb --version
+
+      - name: Tag
+        run: |
+          for i in $TAGS; do
+              docker tag ebook-tools:test "$i"
+          done
+
+      - name: Log in to the registry
+        # The login is kept in the job container's ~/.docker, which is thrown
+        # away with the job, so the VM keeps no credentials.
+        env:
+          REGISTRY_USER: ${{ vars.REGISTRY_USER || github.repository_owner }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          [ -n "$REGISTRY_TOKEN" ] || { echo "set the REGISTRY_TOKEN secret (see the top of this file)"; exit 1; }
+          echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+
+      - name: Push
+        run: |
+          for i in $TAGS; do
+              docker push "$i"
+          done
+
+      - name: Clean up the VM
+        # The tags go; the build cache stays, so the next build is quick.
+        if: always()
+        run: |
+          docker logout "$REGISTRY" || true
+          for i in ebook-tools:test $TAGS; do
+              docker image rm "$i" 2> /dev/null || true
+          done
