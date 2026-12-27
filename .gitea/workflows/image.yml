@@ -8,9 +8,11 @@
 # so every docker command here runs on the VM's Docker. A `-v $PWD/...` would
 # name a folder on the VM, not in the job container (it doesn't exist there,
 # and Docker makes an empty one). So the tests go into the container with
-# `docker cp`, which copies from the job container itself.
+# `docker cp`, which copies from the job container itself. One container stays on
+# the VM afterwards: the builder's, buildx_buildkit_images0, with its build cache.
 #
-# What it pushes:
+# What it pushes, each tag for amd64 and for arm64 (a Raspberry Pi, an Orange
+# Pi): Docker pulls the one its machine runs.
 #   every run         :sha-1a2b3c4   (the commit it was built from)
 #   on master         :latest
 #   on a tag v1.2     :v1.2
@@ -61,23 +63,29 @@ jobs:
           echo "TAGS=$tags" >> "$GITHUB_ENV"
           echo "will push: $tags"
 
-      - name: Build
-        run: docker build --pull -t ebook-tools:test .
+      - name: A builder for amd64 and arm64
+        # `docker build` makes an image for the VM's own processor, amd64. This is
+        # BuildKit in a container of its own, which makes both and pushes them under
+        # one name. binfmt teaches the VM to run arm64 programs, emulated: forgotten
+        # when it restarts, so every run says it again. The builder is one for every
+        # repository's workflow, and on the VM's network, so it finds the registry
+        # as the VM does.
+        run: |
+          docker run --rm --privileged tonistiigi/binfmt --install arm64
+          docker buildx create --name images --driver-opt network=host --use --bootstrap
 
-      - name: Test
+      - name: Build, and test
+        # Each on its own, before anything is pushed.
         # create, then copy the tests in, then start: the container waits
         # between create and start, and --rm removes it once it has exited.
         # docker start -a waits for it and exits with its exit status.
         run: |
-          id=$(docker create --rm --user 1000:1000 ebook-tools:test /ebook-tools/tests/run.sh)
-          docker cp tests "$id:/ebook-tools/tests"
-          docker start -a "$id"
-          docker run --rm --user 1000:1000 ebook-tools:test calibredb --version
-
-      - name: Tag
-        run: |
-          for i in $TAGS; do
-              docker tag ebook-tools:test "$i"
+          for i in amd64 arm64; do
+              docker buildx build --pull --load --platform "linux/$i" -t "ebook-tools:test-$i" .
+              id=$(docker create --rm --platform "linux/$i" --user 1000:1000 "ebook-tools:test-$i" /ebook-tools/tests/run.sh)
+              docker cp tests "$id:/ebook-tools/tests"
+              docker start -a "$id"
+              docker run --rm --platform "linux/$i" --user 1000:1000 "ebook-tools:test-$i" calibredb --version
           done
 
       - name: Log in to the registry
@@ -91,16 +99,20 @@ jobs:
           echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
 
       - name: Push
+        # The same builds, now out of the builder's cache, as one image for both.
+        # registry.insecure: the builder doesn't read the VM's insecure-registries, and
+        # this lets it push to a Gitea on plain http. One on https works too.
         run: |
+          names=()
           for i in $TAGS; do
-              docker push "$i"
+              names+=(-t "$i")
           done
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false "${names[@]}" \
+              --output type=registry,registry.insecure=true .
 
       - name: Clean up the VM
-        # The tags go; the build cache stays, so the next build is quick.
+        # The images go; the builder and its cache stay, so the next build is quick.
         if: always()
         run: |
           docker logout "$REGISTRY" || true
-          for i in ebook-tools:test $TAGS; do
-              docker image rm "$i" 2> /dev/null || true
-          done
+          docker image rm ebook-tools:test-amd64 ebook-tools:test-arm64 2> /dev/null || true
