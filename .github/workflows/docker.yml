@@ -1,5 +1,6 @@
 # Builds the image, runs the repository's tests inside it, and publishes it
-# to GitHub's registry as ghcr.io/<owner>/ebook-tools:
+# to GitHub's registry as ghcr.io/<owner>/ebook-tools, each tag for amd64 and
+# for arm64 (a Raspberry Pi, an Orange Pi):
 #
 #   a push to master   -> :latest and :sha-<commit>
 #   a tag v1.2         -> :v1.2
@@ -23,14 +24,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build
-        run: docker build --pull -t ebook-tools:test .
-
-      - name: Test
+      - name: A builder for amd64 and arm64
+        # `docker build` makes an image for the runner's own processor, amd64. This
+        # one makes both, and binfmt lets the runner run arm64 programs, emulated.
         run: |
-          docker run --rm --user 1000:1000 -v "$PWD/tests:/ebook-tools/tests:ro" \
-              ebook-tools:test /ebook-tools/tests/run.sh
-          docker run --rm --user 1000:1000 ebook-tools:test calibredb --version
+          docker run --rm --privileged tonistiigi/binfmt --install arm64
+          docker buildx create --name images --use --bootstrap
+
+      - name: Build, and test
+        run: |
+          for i in amd64 arm64; do
+              docker buildx build --pull --load --platform "linux/$i" -t "ebook-tools:test-$i" .
+              docker run --rm --platform "linux/$i" --user 1000:1000 -v "$PWD/tests:/ebook-tools/tests:ro" \
+                  "ebook-tools:test-$i" /ebook-tools/tests/run.sh
+              docker run --rm --platform "linux/$i" --user 1000:1000 "ebook-tools:test-$i" calibredb --version
+          done
 
       - name: Publish
         if: github.event_name != 'pull_request'
@@ -44,7 +52,8 @@ jobs:
               tags=(latest "sha-${GITHUB_SHA::7}")
           fi
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          names=()
           for i in "${tags[@]}"; do
-              docker tag ebook-tools:test "$image:$i"
-              docker push "$image:$i"
+              names+=(-t "$image:$i")
           done
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false "${names[@]}" --push .

@@ -3,7 +3,7 @@
 > **This fork** keeps ebook-tools' scripts as they are and adds a Docker
 > image that builds today: current Debian and calibre, without the Goodreads
 > and WorldCat plugins (both services have closed their APIs). It's built,
-> tested and published by `.github/workflows/docker.yml`:
+> tested and published, for amd64 and arm64, by `.github/workflows/docker.yml`:
 >
 > ```
 > docker pull ghcr.io/yeroc03/ebook-tools:latest
